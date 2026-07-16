@@ -1,0 +1,577 @@
+/**
+ * Audio Converter GUI - Improved Version
+ * A graphical interface for audio conversion using FFmpeg
+ * Features: configurable output filename, format selection, bitrate, sample rate
+ */
+
+#include <windows.h>
+#include <commctrl.h>
+#include <string>
+#include <vector>
+#include <filesystem>
+#include <sstream>
+#include <fstream>
+#include <algorithm>
+#include <thread>
+
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "winmm.lib")
+
+namespace fs = std::filesystem;
+
+// Control IDs
+#define IDC_INPUT_EDIT          1001
+#define IDC_INPUT_BROWSE        1002
+#define IDC_OUTPUT_EDIT         1003
+#define IDC_OUTPUT_BROWSE       1004
+#define IDC_FORMAT_COMBO        1005
+#define IDC_BITRATE_EDIT        1006
+#define IDC_SAMPLERATE_EDIT     1007
+#define IDC_CONVERT_BUTTON      1008
+#define IDC_PROGRESS            1009
+#define IDC_STATUS              1010
+#define IDC_FFMPEG_PATH_EDIT    1011
+#define IDC_FFMPEG_BROWSE       1012
+
+// Global variables
+HINSTANCE hInst;
+HWND hWnd;
+HFONT hFont;
+HFONT hFontBold;
+
+// Thread parameters structure
+struct ConvertThreadParams {
+    HWND hWnd;
+    std::wstring input;
+    std::wstring output;
+    std::wstring bitrate;
+    std::wstring sampleRate;
+    int formatIndex;
+};
+
+// Function declarations
+LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+BOOL CALLBACK AboutDlgProc(HWND, UINT, WPARAM, LPARAM);
+void InitializeCommonControls();
+std::wstring GetFFmpegPath();
+bool CheckFFmpeg();
+bool ConvertAudioFile(const std::wstring& input, const std::wstring& output, 
+                     const std::wstring& bitrate, const std::wstring& sampleRate,
+                     const std::wstring& format,
+                     HWND hWndStatus, HWND hWndProgress);
+void UpdateStatus(HWND hWndStatus, const std::wstring& message);
+void UpdateProgress(HWND hWndProgress, int percent);
+std::wstring GetFileExtension(const std::wstring& filename);
+std::string GetFormatExtension(int formatIndex);
+DWORD WINAPI ConvertThreadProc(LPVOID lpParam);
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
+    WNDCLASSEXW wcex;
+    HWND hWnd;
+    MSG msg;
+    
+    // Initialize common controls
+    InitializeCommonControls();
+    
+    hInst = hInstance;
+    
+    // Register window class
+    wcex.cbSize = sizeof(WNDCLASSEX);
+    wcex.style = CS_HREDRAW | CS_VREDRAW;
+    wcex.lpfnWndProc = WndProc;
+    wcex.cbClsExtra = 0;
+    wcex.cbWndExtra = 0;
+    wcex.hInstance = hInstance;
+    wcex.hIcon = LoadIcon(hInstance, IDI_APPLICATION);
+    wcex.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wcex.hbrBackground = (HBRUSH)(COLOR_WINDOW+1);
+    wcex.lpszMenuName = NULL;
+    wcex.lpszClassName = L"AudioConverterWindowClass";
+    wcex.hIconSm = LoadIcon(wcex.hInstance, IDI_APPLICATION);
+    
+    if (!RegisterClassExW(&wcex))
+        return 0;
+    
+    // Create window - increased size for better usability (1000x700)
+    hWnd = CreateWindowExW(
+        0,
+        L"AudioConverterWindowClass",
+        L"Audio Converter Pro",
+        WS_OVERLAPPEDWINDOW | WS_MINIMIZEBOX | WS_SYSMENU,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1000, 700,
+        NULL, NULL, hInstance, NULL);
+    
+    if (!hWnd)
+        return 0;
+    
+    ShowWindow(hWnd, nCmdShow);
+    UpdateWindow(hWnd);
+    
+    // Message loop
+    while (GetMessage(&msg, NULL, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+    
+    return (int) msg.wParam;
+}
+
+void InitializeCommonControls() {
+    INITCOMMONCONTROLSEX icex;
+    icex.dwSize = sizeof(INITCOMMONCONTROLSEX);
+    icex.dwICC = ICC_WIN95_CLASSES | ICC_BAR_CLASSES;
+    InitCommonControlsEx(&icex);
+}
+
+std::wstring GetFFmpegPath() {
+    wchar_t path[MAX_PATH];
+    DWORD len = GetEnvironmentVariableW(L"FFMPEG_PATH", path, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        return std::wstring(path);
+    }
+    return L"ffmpeg"; // Default to assuming it's in PATH
+}
+
+bool CheckFFmpeg() {
+    std::wstring ffmpegPath = GetFFmpegPath();
+    std::wstring command = ffmpegPath + L" -version";
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    BOOL success = CreateProcessW(
+        NULL, 
+        &command[0], 
+        NULL, 
+        NULL, 
+        FALSE, 
+        0, 
+        NULL, 
+        NULL, 
+        &si, 
+        &pi);
+    
+    if (!success) return false;
+    
+    WaitForSingleObject(pi.hProcess, 5000); // Wait up to 5 seconds
+    DWORD exitCode;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    
+    return (exitCode == 0);
+}
+
+std::wstring GetFileExtension(const std::wstring& filename) {
+    size_t dotPos = filename.find_last_of(L".");
+    if (dotPos == std::wstring::npos) return L"";
+    return filename.substr(dotPos + 1);
+}
+
+std::string GetFormatExtension(int formatIndex) {
+    switch (formatIndex) {
+        case 0: return ""; // Same as input
+        case 1: return "mp3";
+        case 2: return "wav";
+        case 3: return "flac";
+        case 4: return "aac";
+        case 5: return "ogg";
+        default: return "mp3";
+    }
+}
+
+bool ConvertAudioFile(const std::wstring& input, const std::wstring& output, 
+                     const std::wstring& bitrate, const std::wstring& sampleRate,
+                     const std::wstring& format,
+                     HWND hWndStatus, HWND hWndProgress) {
+    // Validate input file
+    if (!fs::exists(input)) {
+        UpdateStatus(hWndStatus, L"Error: Input file does not exist.");
+        return false;
+    }
+    
+    // Create output directory if needed
+    fs::path outPath(output);
+    if (!outPath.parent_path().empty() && !fs::exists(outPath.parent_path())) {
+        try {
+            fs::create_directories(outPath.parent_path());
+        } catch (...) {
+            UpdateStatus(hWndStatus, L"Error: Could not create output directory.");
+            return false;
+        }
+    }
+    
+    // Check FFmpeg
+    if (!CheckFFmpeg()) {
+        UpdateStatus(hWndStatus, L"Error: FFmpeg not found. Please check FFmpeg path.");
+        return false;
+    }
+    
+    // Build FFmpeg command
+    std::wstring ffmpegPath = GetFFmpegPath();
+    std::wstringstream cmd;
+    cmd << L"\"" << ffmpegPath << L"\" -i \"" << input << L"\" -y ";
+    
+    // Add audio codec based on format if not "Same as input"
+    // We'll let FFmpeg handle format selection based on extension unless specified
+    
+    if (!bitrate.empty()) {
+        cmd << L"-b:a " << bitrate << L" ";
+    }
+    if (!sampleRate.empty()) {
+        cmd << L"-ar " << sampleRate << L" ";
+    }
+    
+    cmd << L"\"" << output << L"\"";
+    
+    // Update status
+    UpdateStatus(hWndStatus, L"Converting...");
+    UpdateProgress(hWndProgress, 10);
+    
+    // Execute FFmpeg
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE; // Hide FFmpeg window
+    
+    BOOL success = CreateProcessW(
+        NULL, 
+        &cmd.str()[0], 
+        NULL, 
+        NULL, 
+        FALSE, 
+        CREATE_NO_WINDOW, 
+        NULL, 
+        NULL, 
+        &si, 
+        &pi);
+    
+    if (!success) {
+        UpdateStatus(hWndStatus, L"Error: Failed to start FFmpeg.");
+        UpdateProgress(hWndProgress, 0);
+        return false;
+    }
+    
+    UpdateProgress(hWndProgress, 50);
+    
+    // Wait for completion
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    
+    UpdateProgress(hWndProgress, 100);
+    
+    if (exitCode == 0) {
+        UpdateStatus(hWndStatus, L"Conversion completed successfully!");
+        return true;
+    } else {
+        UpdateStatus(hWndStatus, L"Error: Conversion failed.");
+        return false;
+    }
+}
+
+void UpdateStatus(HWND hWndStatus, const std::wstring& message) {
+    SetWindowTextW(hWndStatus, message.c_str());
+}
+
+void UpdateProgress(HWND hWndProgress, int percent) {
+    SendMessage(hWndProgress, PBM_SETPOS, percent, 0);
+}
+
+DWORD WINAPI ConvertThreadProc(LPVOID lpParam) {
+    ConvertThreadParams* params = static_cast<ConvertThreadParams*>(lpParam);
+    HWND hWnd = params->hWnd;
+    
+    HWND hStatus = GetDlgItem(hWnd, IDC_STATUS);
+    HWND hProgress = GetDlgItem(hWnd, IDC_PROGRESS);
+    HWND hConvertButton = GetDlgItem(hWnd, IDC_CONVERT_BUTTON);
+    
+    // Convert format extension from string to wstring properly
+    std::string formatExtStr = GetFormatExtension(params->formatIndex);
+    std::wstring formatExtW(formatExtStr.begin(), formatExtStr.end());
+    
+    bool success = ConvertAudioFile(params->input, params->output, params->bitrate, params->sampleRate, 
+                                  formatExtW.c_str(),
+                                  hStatus, hProgress);
+    
+    // Re-enable convert button
+    EnableWindow(hConvertButton, TRUE);
+    
+    // Clean up
+    delete params;
+    return 0;
+}
+
+LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    static HWND hInputEdit, hInputBrowse, hOutputEdit, hOutputBrowse;
+    static HWND hFormatCombo, hBitrateEdit, hSamplerateEdit;
+    static HWND hConvertButton, hProgress, hStatus;
+    static HWND hFFmpegPathEdit, hFFmpegBrowse;
+    
+    switch (message) {
+        case WM_CREATE: {
+            // Create fonts
+            hFont = CreateFont(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_OUTLINE_PRECIS,
+                              DEFAULT_QUALITY, CLEARTYPE_QUALITY,
+                              VARIABLE_PITCH, TEXT("Segoe UI"));
+            
+            hFontBold = CreateFont(14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                  DEFAULT_CHARSET, OUT_OUTLINE_PRECIS,
+                                  DEFAULT_QUALITY, CLEARTYPE_QUALITY,
+                                  VARIABLE_PITCH, TEXT("Segoe UI"));
+            
+            // Create controls with better spacing and grouping
+            int startX = 20;
+            int controlWidth = 300;
+            int labelWidth = 100;
+            int browseWidth = 80;
+            int y = 20;
+            int rowHeight = 30;
+            
+            // Input file
+            CreateWindowExW(0, L"STATIC", L"Input File:", WS_VISIBLE | WS_CHILD,
+                          startX, y, labelWidth, 20, hWnd, NULL, hInst, NULL);
+            hInputEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                       WS_VISIBLE | WS_CHILD | WS_TABSTOP,
+                                       startX + labelWidth, y, controlWidth, 22, hWnd, (HMENU)IDC_INPUT_EDIT, hInst, NULL);
+            hInputBrowse = CreateWindowExW(0, L"BUTTON", L"Browse...",
+                                         WS_VISIBLE | WS_CHILD | WS_TABSTOP,
+                                         startX + labelWidth + controlWidth + 10, y, browseWidth, 22, hWnd, (HMENU)IDC_INPUT_BROWSE, hInst, NULL);
+            
+            y += rowHeight + 10;
+            
+            // Output file
+            CreateWindowExW(0, L"STATIC", L"Output File:", WS_VISIBLE | WS_CHILD,
+                          startX, y, labelWidth, 20, hWnd, NULL, hInst, NULL);
+            hOutputEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                        WS_VISIBLE | WS_CHILD | WS_TABSTOP,
+                                        startX + labelWidth, y, controlWidth, 22, hWnd, (HMENU)IDC_OUTPUT_EDIT, hInst, NULL);
+            hOutputBrowse = CreateWindowExW(0, L"BUTTON", L"Browse...",
+                                          WS_VISIBLE | WS_CHILD | WS_TABSTOP,
+                                          startX + labelWidth + controlWidth + 10, y, browseWidth, 22, hWnd, (HMENU)IDC_OUTPUT_BROWSE, hInst, NULL);
+            
+            y += rowHeight + 10;
+            
+            // Format selection
+            CreateWindowExW(0, L"STATIC", L"Output Format:", WS_VISIBLE | WS_CHILD,
+                          startX, y, labelWidth, 20, hWnd, NULL, hInst, NULL);
+            hFormatCombo = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                                         WS_VISIBLE | WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST,
+                                         startX + labelWidth, y, 150, 22, hWnd, (HMENU)IDC_FORMAT_COMBO, hInst, NULL);
+            // Add formats
+            SendMessage(hFormatCombo, CB_ADDSTRING, 0, (LPARAM)L"Same as input");
+            SendMessage(hFormatCombo, CB_ADDSTRING, 0, (LPARAM)L"MP3");
+            SendMessage(hFormatCombo, CB_ADDSTRING, 0, (LPARAM)L"WAV");
+            SendMessage(hFormatCombo, CB_ADDSTRING, 0, (LPARAM)L"FLAC");
+            SendMessage(hFormatCombo, CB_ADDSTRING, 0, (LPARAM)L"AAC");
+            SendMessage(hFormatCombo, CB_ADDSTRING, 0, (LPARAM)L"OGG");
+            SendMessage(hFormatCombo, CB_SETCURSEL, 0, 0); // Select first item
+            
+            y += rowHeight + 10;
+            
+            y += rowHeight + 10;
+            
+            // FFmpeg path
+            CreateWindowExW(0, L"STATIC", L"FFmpeg Path:", WS_VISIBLE | WS_CHILD,
+                          startX, y, labelWidth, 20, hWnd, NULL, hInst, NULL);
+            hFFmpegPathEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                            WS_VISIBLE | WS_CHILD | WS_TABSTOP,
+                                            startX + labelWidth, y, controlWidth, 22, hWnd, (HMENU)IDC_FFMPEG_PATH_EDIT, hInst, NULL);
+            hFFmpegBrowse = CreateWindowExW(0, L"BUTTON", L"Browse...",
+                                          WS_VISIBLE | WS_CHILD | WS_TABSTOP,
+                                          startX + labelWidth + controlWidth + 10, y, browseWidth, 22, hWnd, (HMENU)IDC_FFMPEG_BROWSE, hInst, NULL);
+            
+            y += rowHeight + 20;
+            
+            // Convert button
+            hConvertButton = CreateWindowExW(0, L"BUTTON", L"Convert",
+                                           WS_VISIBLE | WS_CHILD | WS_TABSTOP,
+                                           startX + labelWidth + controlWidth/2 - 50, y, 100, 30, hWnd, (HMENU)IDC_CONVERT_BUTTON, hInst, NULL);
+            
+            y += 40;
+            
+            // Progress bar
+            hProgress = CreateWindowExW(0, PROGRESS_CLASSW, L"",
+                                      WS_VISIBLE | WS_CHILD,
+                                      startX, y, 700, 20, hWnd, (HMENU)IDC_PROGRESS, hInst, NULL);
+            SendMessage(hProgress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+            SendMessage(hProgress, PBM_SETSTEP, 10, 0);
+            
+            y += 30;
+            
+            // Status bar
+            hStatus = CreateWindowExW(WS_EX_CLIENTEDGE, L"STATIC", L"Ready",
+                                    WS_VISIBLE | WS_CHILD | SS_SUNKEN,
+                                    startX, y, 700, 22, hWnd, (HMENU)IDC_STATUS, hInst, NULL);
+            
+            // Set font for all controls
+            SendMessage(hInputEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+            SendMessage(hInputBrowse, WM_SETFONT, (WPARAM)hFont, TRUE);
+            SendMessage(hOutputEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+            SendMessage(hOutputBrowse, WM_SETFONT, (WPARAM)hFont, TRUE);
+            SendMessage(hFormatCombo, WM_SETFONT, (WPARAM)hFont, TRUE);
+            SendMessage(hBitrateEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+            SendMessage(hSamplerateEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+            SendMessage(hFFmpegPathEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+            SendMessage(hFFmpegBrowse, WM_SETFONT, (WPARAM)hFont, TRUE);
+            SendMessage(hConvertButton, WM_SETFONT, (WPARAM)hFont, TRUE);
+            SendMessage(hStatus, WM_SETFONT, (WPARAM)hFont, TRUE);
+            
+            // Set default FFmpeg path from environment
+            std::wstring ffmpegPath = GetFFmpegPath();
+            if (ffmpegPath != L"ffmpeg") {
+                SetWindowTextW(hFFmpegPathEdit, ffmpegPath.c_str());
+            }
+            
+            break;
+        }
+        case WM_COMMAND: {
+            switch (LOWORD(wParam)) {
+                case IDC_INPUT_BROWSE: {
+                    wchar_t filePath[MAX_PATH] = L"";
+                    OPENFILENAMEW ofn = { sizeof(ofn) };
+                    ofn.hwndOwner = hWnd;
+                    ofn.lpstrFile = filePath;
+                    ofn.nMaxFile = MAX_PATH;
+                    ofn.lpstrFilter = L"All Files\0*.*\0Audio Files\0*.wav;*.mp3;*.flac;*.aac;*.ogg;*.m4a;*.flac\0\0";
+                    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                    if (GetOpenFileNameW(&ofn)) {
+                        SetWindowTextW(hInputEdit, filePath);
+                        // Auto-suggest output path based on input and selected format
+                        wchar_t drive[MAX_PATH], dir[MAX_PATH], fname[MAX_PATH], ext[MAX_PATH];
+                        _wsplitpath_s(filePath, drive, dir, fname, ext);
+                        
+                        int formatIndex = SendMessage(hFormatCombo, CB_GETCURSEL, 0, 0);
+                        std::string formatExt = GetFormatExtension(formatIndex);
+                        
+                        wchar_t outputPath[MAX_PATH];
+                        if (formatExt.empty()) {
+                            // Same as input - keep original extension
+                            swprintf_s(outputPath, L"%s%s%s_converted%s", drive, dir, fname, ext);
+                        } else {
+                            // Use selected format
+                            swprintf_s(outputPath, L"%s%s%s_converted.%s", drive, dir, fname, std::wstring(formatExt.begin(), formatExt.end()).c_str());
+                        }
+                        SetWindowTextW(hOutputEdit, outputPath);
+                    }
+                    break;
+                }
+                case IDC_OUTPUT_BROWSE: {
+                    wchar_t filePath[MAX_PATH] = L"";
+                    OPENFILENAMEW ofn = { sizeof(ofn) };
+                    ofn.hwndOwner = hWnd;
+                    ofn.lpstrFile = filePath;
+                    ofn.nMaxFile = MAX_PATH;
+                    ofn.lpstrFilter = L"All Files\0*.*\0";
+                    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+                    if (GetSaveFileNameW(&ofn)) {
+                        SetWindowTextW(hOutputEdit, filePath);
+                    }
+                    break;
+                }
+                case IDC_FFMPEG_BROWSE: {
+                    wchar_t filePath[MAX_PATH] = L"ffmpeg.exe";
+                    OPENFILENAMEW ofn = { sizeof(ofn) };
+                    ofn.hwndOwner = hWnd;
+                    ofn.lpstrFile = filePath;
+                    ofn.nMaxFile = MAX_PATH;
+                    ofn.lpstrFilter = L"Executable Files\0*.exe\0All Files\0*.*\0\0";
+                    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                    if (GetOpenFileNameW(&ofn)) {
+                        SetWindowTextW(hFFmpegPathEdit, filePath);
+                    }
+                    break;
+                }
+                case IDC_FORMAT_COMBO: {
+                    if (HIWORD(wParam) == CBN_SELCHANGE) {
+                        // Format changed, update output filename suggestion if input is set
+                        wchar_t inputPath[MAX_PATH] = L"";
+                        GetWindowTextW(hInputEdit, inputPath, MAX_PATH);
+                        if (wcslen(inputPath) > 0) {
+                            wchar_t drive[MAX_PATH], dir[MAX_PATH], fname[MAX_PATH], ext[MAX_PATH];
+                            _wsplitpath_s(inputPath, drive, dir, fname, ext);
+                            
+                            int formatIndex = SendMessage(hFormatCombo, CB_GETCURSEL, 0, 0);
+                            std::string formatExt = GetFormatExtension(formatIndex);
+                            
+                            wchar_t outputPath[MAX_PATH];
+                            if (formatExt.empty()) {
+                                // Same as input - keep original extension
+                                swprintf_s(outputPath, L"%s%s%s_converted%s", drive, dir, fname, ext);
+                            } else {
+                                // Use selected format
+                                swprintf_s(outputPath, L"%s%s%s_converted.%s", drive, dir, fname, std::wstring(formatExt.begin(), formatExt.end()).c_str());
+                            }
+                            SetWindowTextW(hOutputEdit, outputPath);
+                        }
+                    }
+                    break;
+                }
+                case IDC_CONVERT_BUTTON: {
+                    // Get values from controls
+                    wchar_t input[MAX_PATH], output[MAX_PATH], bitrate[32], sampleRate[32];
+                    GetWindowTextW(hInputEdit, input, MAX_PATH);
+                    GetWindowTextW(hOutputEdit, output, MAX_PATH);
+                    GetWindowTextW(hBitrateEdit, bitrate, 32);
+                    GetWindowTextW(hSamplerateEdit, sampleRate, 32);
+                    int formatIndex = SendMessage(hFormatCombo, CB_GETCURSEL, 0, 0);
+                    
+                    // Validate inputs
+                    if (wcslen(input) == 0) {
+                        UpdateStatus(hStatus, L"Error: Please select an input file.");
+                        break;
+                    }
+                    if (wcslen(output) == 0) {
+                        UpdateStatus(hStatus, L"Error: Please specify an output file.");
+                        break;
+                    }
+                    
+                    // Check FFmpeg
+                    UpdateStatus(hStatus, L"Checking FFmpeg...");
+                    if (!CheckFFmpeg()) {
+                        UpdateStatus(hStatus, L"Error: FFmpeg not found. Please check FFmpeg path.");
+                        break;
+                    }
+                    
+                    // Disable convert button during conversion
+                    EnableWindow(hConvertButton, FALSE);
+                    
+                    // Perform conversion in a separate thread to avoid freezing UI
+                    ConvertThreadParams* params = new ConvertThreadParams{
+                        hWnd,
+                        std::wstring(input),
+                        std::wstring(output),
+                        std::wstring(bitrate),
+                        std::wstring(sampleRate),
+                        formatIndex
+                    };
+                    
+                    CreateThread(NULL, 0, ConvertThreadProc, params, 0, NULL);
+                    
+                    break;
+                }
+            }
+            break;
+        }
+        case WM_SIZE: {
+            // Resize controls proportionally
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            int width = rc.right - rc.left;
+            int height = rc.bottom - rc.top;
+            
+            // You could add responsive layout logic here
+            break;
+        }
+        case WM_CLOSE:
+            DestroyWindow(hWnd);
+            break;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            break;
+        default:
+            return DefWindowProc(hWnd, message, wParam, lParam);
+    }
+    return 0;
+}
